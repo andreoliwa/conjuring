@@ -603,9 +603,9 @@ def fix_video(c: Context, file: list[str]) -> None:
 
 
 @task
-def sync_subtitle(c: Context, episode: str) -> None:
+def sync_subtitle(c: Context, partial_file_name: str) -> None:
     """Sync subtitles for an episode or movie."""
     fzf_cmd = "fzf --height 40% --reverse --inline-info"
-    video = c.run(f"fd {episode} | {fzf_cmd} --header='Choose a video file'", pty=False).stdout.strip()
-    subtitle = c.run(f"fd {episode} | {fzf_cmd} --header='Choose a subtitle'", pty=False).stdout.strip()
+    video = c.run(f"fd {partial_file_name} | {fzf_cmd} --header='Choose a video file'", pty=False).stdout.strip()
+    subtitle = c.run(f"fd {partial_file_name} | {fzf_cmd} --header='Choose a subtitle'", pty=False).stdout.strip()
     c.run(f'ffsubsync --max-offset-seconds 600 --overwrite-input "{video}" -i "{subtitle}"')
