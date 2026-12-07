@@ -23,11 +23,11 @@ repos:
       - id: end-of-file-fixer
       - id: trailing-whitespace
   - repo: https://github.com/google/keep-sorted
-    rev: v0.11.0
+    rev: v0.11.1
     hooks:
       - id: keep-sorted
   - repo: https://github.com/astral-sh/ruff-pre-commit
-    rev: v0.15.22
+    rev: v0.17.6
     hooks:
       - id: ruff-format
       - id: ruff-check
@@ -40,12 +40,12 @@ repos:
           - pre-commit
   # Python-packaged Rust binary; no npm installation is needed.
   - repo: https://github.com/rvben/rumdl-pre-commit
-    rev: v0.3.5
+    rev: v0.3.11
     hooks:
       - id: rumdl-check
         args: [--fix]
   - repo: https://github.com/asottile/blacken-docs
-    rev: 1.20.0
+    rev: 1.21.0
     hooks:
       - id: blacken-docs
         additional_dependencies: [black==23.7.0]
@@ -76,7 +76,7 @@ repos:
       - id: commitizen
         stages: [commit-msg]
   - repo: https://github.com/shellcheck-py/shellcheck-py
-    rev: v0.11.0.1
+    rev: v0.11.0.1-1
     hooks:
       - id: shellcheck
   - repo: https://github.com/jumanjihouse/pre-commit-hooks
