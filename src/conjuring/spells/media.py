@@ -39,6 +39,7 @@ MAX_COUNT = 1000
 MAX_FILE_SIZE_KB = 512
 MAX_SIZE = 1_000_000_000  # 1 GB
 SHOULD_PREFIX = True
+SUBTITLE_EXTENSIONS = {"ass", "srt", "ssa", "sub", "vtt"}
 VIDEO_EXTENSIONS = {"avi", "mp4", "mkv", "mov", "wmv", "flv", "webm", "m4v", "mpg", "mpeg"}
 # keep-sorted end
 
@@ -602,10 +603,161 @@ def fix_video(c: Context, file: list[str]) -> None:
         run_command(c, f'touch -r "{old_file}" "{new_file}"')
 
 
-@task
-def sync_subtitle(c: Context, partial_file_name: str) -> None:
-    """Sync subtitles for an episode or movie."""
-    fzf_cmd = "fzf --height 40% --reverse --inline-info"
-    video = c.run(f"fd {partial_file_name} | {fzf_cmd} --header='Choose a video file'", pty=False).stdout.strip()
-    subtitle = c.run(f"fd {partial_file_name} | {fzf_cmd} --header='Choose a subtitle'", pty=False).stdout.strip()
-    c.run(f'ffsubsync --max-offset-seconds 600 --overwrite-input "{video}" -i "{subtitle}"')
+def _find_media_files(
+    c: Context, pattern: str, dirs: list[Path], extensions: set[str], *, batch: bool = False
+) -> list[Path]:
+    extension_flags = [f"--extension {ext}" for ext in sorted(extensions)]
+    result = run_command(
+        c,
+        "fd --type file --absolute-path",
+        "--fixed-strings --hidden --no-ignore" if batch else "",
+        "--exclude '._*'",  # macOS metadata files can have video or subtitle extensions.
+        *extension_flags,
+        "--",
+        quote(pattern),
+        *(quote(str(directory)) for directory in dirs),
+        hide="stdout",
+        echo=False,
+        in_stream=False,
+    )
+    return sorted({Path(line) for line in result.stdout.splitlines()})
+
+
+def _pick_media_file(c: Context, paths: list[Path], header: str, *, preview: str = "") -> str:
+    if not paths:
+        return ""
+    # Show only the file name, but keep the full path for the preview and sync.
+    preview_options = "--delimiter=/ --with-nth=-1 --keep-right --height=100% --preview-window=right:30%"
+    result = run_command(
+        c,
+        "printf '%s\\n'",
+        *(quote(str(path)) for path in paths),
+        "| fzf --reverse --info=inline --no-multi --no-select-1",
+        f"--header={quote(header)}",
+        preview_options if preview else "--height=40%",
+        f"--preview={quote(preview)}" if preview else "",
+        hide="stdout",
+        echo=False,
+        pty=False,
+        in_stream=False,
+        warn=True,
+    )
+    if result.exited in (1, 130):
+        return ""
+    if result.failed:
+        print_error(f"fzf failed (exit {result.exited})")
+        raise SystemExit(1)
+    return result.stdout.strip()
+
+
+def _pick_subtitle(c: Context, video: Path, subtitles: list[Path]) -> str:
+    return _pick_media_file(c, subtitles, f"Choose a subtitle for {video.name}", preview="head -n 100 {}")
+
+
+def _collect_subtitle_pairs(c: Context, videos: list[Path]) -> list[tuple[Path, str]]:
+    pairs: list[tuple[Path, str]] = []
+    selected_paths: set[Path] = set()
+    with tqdm(videos, desc="Selecting subtitles", unit="video") as progress:
+        for video in progress:
+            subtitles = sorted(
+                path
+                for path in video.parent.iterdir()
+                if path.name.startswith(video.stem) and path.suffix[1:] in SUBTITLE_EXTENSIONS and path.is_file()
+            )
+            if not subtitles:
+                tqdm.write(f"No matching subtitles for {video}")
+                continue
+            subtitle = _pick_subtitle(c, video, subtitles)
+            if not subtitle:
+                tqdm.write("Selection cancelled. No subtitles were synced.")
+                return []
+            path = Path(subtitle).resolve()
+            if path in selected_paths:
+                tqdm.write(f"Selected {subtitle} for more than one video. No subtitles were synced.")
+                raise SystemExit(1)
+            selected_paths.add(path)
+            pairs.append((video, subtitle))
+    return pairs
+
+
+def _sync_subtitle_pairs(c: Context, pairs: list[tuple[Path, str]]) -> None:
+    if not pairs:
+        return
+    failed = []
+    with tqdm(pairs, desc="Syncing subtitles", unit="subtitle") as progress:
+        for video, subtitle in progress:
+            result = run_command(
+                c,
+                "ffsubsync --max-offset-seconds 600 --overwrite-input",
+                quote(str(video)),
+                "-i",
+                quote(subtitle),
+                hide=True,
+                in_stream=False,
+                warn=True,
+            )
+            if result.failed:
+                failed.append(subtitle)
+                tqdm.write(f"Could not sync {subtitle}:\n{result.stderr.strip()}")
+    if failed:
+        print_error(f"Failed to sync {len(failed)} of {len(pairs)} subtitles")
+        raise SystemExit(1)
+
+
+def _resolve_subtitle_dir(name: str) -> Path:
+    directory = Path(name).expanduser()
+    if directory.is_dir():
+        return directory.resolve()
+
+    parent = directory.parent
+    partial_name = directory.name.casefold()
+    if parent.is_dir():
+        matches = sorted(path for path in parent.iterdir() if partial_name in path.name.casefold() and path.is_dir())
+        if len(matches) == 1:
+            return matches[0].resolve()
+        if matches:
+            print_error(f"More than one match for {name!r}. Use an exact path:", *map(str, matches), join_nl=True)
+            raise SystemExit(1)
+
+    print_error(f"No directory matches {name!r}")
+    raise SystemExit(1)
+
+
+@task(
+    help={
+        "dir": "Directory path or unique partial name to scan recursively. Repeat for more directories",
+        "partial_file_name": "Limit the search by file name",
+    },
+    iterable=["dir_"],
+)
+def sync_subtitle(c: Context, partial_file_name: str = "", dir_: list[str] | None = None) -> None:
+    """Choose subtitles, then sync the selected files in place."""
+    if not (dir_ or partial_file_name):
+        print_error("Provide --dir or --partial-file-name")
+        raise SystemExit(1)
+
+    dirs = [_resolve_subtitle_dir(directory) for directory in dir_] if dir_ else [Path.cwd()]
+
+    videos = _find_media_files(c, partial_file_name, dirs, VIDEO_EXTENSIONS, batch=bool(dir_))
+    if not videos:
+        print_warning("No matching videos found")
+        return
+    if dir_:
+        _sync_subtitle_pairs(c, _collect_subtitle_pairs(c, videos))
+        return
+
+    chosen_video = _pick_media_file(c, videos, "Choose a video file")
+    if not chosen_video:
+        return
+    video = Path(chosen_video)
+    subtitles = [
+        path
+        for path in _find_media_files(c, partial_file_name, dirs, SUBTITLE_EXTENSIONS)
+        if path.suffix[1:] in SUBTITLE_EXTENSIONS
+    ]
+    if not subtitles:
+        print_warning("No matching subtitles found")
+        return
+    subtitle = _pick_subtitle(c, video, subtitles)
+    if subtitle:
+        _sync_subtitle_pairs(c, [(video, subtitle)])
