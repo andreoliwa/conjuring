@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import shutil
 import tempfile
+import time
 from enum import Enum
 from pathlib import Path
 from shlex import quote
@@ -632,7 +633,7 @@ def _pick_media_file(c: Context, paths: list[Path], header: str, *, preview: str
         c,
         "printf '%s\\n'",
         *(quote(str(path)) for path in paths),
-        "| fzf --reverse --info=inline --no-multi --no-select-1",
+        "| fzf --reverse --info=inline --no-multi --select-1",
         f"--header={quote(header)}",
         preview_options if preview else "--height=40%",
         f"--preview={quote(preview)}" if preview else "",
@@ -654,7 +655,12 @@ def _pick_subtitle(c: Context, video: Path, subtitles: list[Path]) -> str:
     return _pick_media_file(c, subtitles, f"Choose a subtitle for {video.name}", preview="head -n 100 {}")
 
 
-def _collect_subtitle_pairs(c: Context, videos: list[Path]) -> list[tuple[Path, str]]:
+def _is_recently_modified(path: Path, skip_recent_hours: float) -> bool:
+    """Tell if the file changed within the last hours (ffsubsync overwrites the file, so this marks synced ones)."""
+    return skip_recent_hours > 0 and time.time() - path.stat().st_mtime < skip_recent_hours * 3600
+
+
+def _collect_subtitle_pairs(c: Context, videos: list[Path], skip_recent_hours: float = 0) -> list[tuple[Path, str]]:
     pairs: list[tuple[Path, str]] = []
     selected_paths: set[Path] = set()
     with tqdm(videos, desc="Selecting subtitles", unit="video") as progress:
@@ -664,8 +670,9 @@ def _collect_subtitle_pairs(c: Context, videos: list[Path]) -> list[tuple[Path, 
                 for path in video.parent.iterdir()
                 if path.name.startswith(video.stem) and path.suffix[1:] in SUBTITLE_EXTENSIONS and path.is_file()
             )
+            subtitles = [path for path in subtitles if not _is_recently_modified(path, skip_recent_hours)]
             if not subtitles:
-                tqdm.write(f"No matching subtitles for {video}")
+                tqdm.write(f"No matching or old enough subtitles for {video}")
                 continue
             subtitle = _pick_subtitle(c, video, subtitles)
             if not subtitle:
@@ -684,21 +691,24 @@ def _sync_subtitle_pairs(c: Context, pairs: list[tuple[Path, str]]) -> None:
     if not pairs:
         return
     failed = []
-    with tqdm(pairs, desc="Syncing subtitles", unit="subtitle") as progress:
-        for video, subtitle in progress:
-            result = run_command(
-                c,
-                "ffsubsync --max-offset-seconds 600 --overwrite-input",
-                quote(str(video)),
-                "-i",
-                quote(subtitle),
-                hide=True,
-                in_stream=False,
-                warn=True,
-            )
-            if result.failed:
-                failed.append(subtitle)
-                tqdm.write(f"Could not sync {subtitle}:\n{result.stderr.strip()}")
+    # No outer progress bar: ffsubsync draws its own bar on stderr, and two bars garble each other.
+    # A pty makes ffsubsync show that bar live, and invoke still captures the output.
+    for index, (video, subtitle) in enumerate(pairs, start=1):
+        print_success(f"Syncing subtitle {index}/{len(pairs)}: {Path(subtitle).name}")
+        result = run_command(
+            c,
+            "ffsubsync --max-offset-seconds 600 --overwrite-input",
+            quote(str(video)),
+            "-i",
+            quote(subtitle),
+            hide=False,
+            pty=True,
+            in_stream=False,
+            warn=True,
+        )
+        if result.failed:
+            failed.append(subtitle)
+            print_error(f"Could not sync {subtitle}")
     if failed:
         print_error(f"Failed to sync {len(failed)} of {len(pairs)} subtitles")
         raise SystemExit(1)
@@ -727,10 +737,13 @@ def _resolve_subtitle_dir(name: str) -> Path:
     help={
         "dir": "Directory path or unique partial name to scan recursively. Repeat for more directories",
         "partial_file_name": "Limit the search by file name",
+        "skip_recent_hours": "Skip subtitles modified in the last N hours (default: 24). Use 0 to sync them all",
     },
     iterable=["dir_"],
 )
-def sync_subtitle(c: Context, partial_file_name: str = "", dir_: list[str] | None = None) -> None:
+def sync_subtitle(
+    c: Context, partial_file_name: str = "", dir_: list[str] | None = None, skip_recent_hours: float = 24
+) -> None:
     """Choose subtitles, then sync the selected files in place."""
     if not (dir_ or partial_file_name):
         print_error("Provide --dir or --partial-file-name")
@@ -743,7 +756,7 @@ def sync_subtitle(c: Context, partial_file_name: str = "", dir_: list[str] | Non
         print_warning("No matching videos found")
         return
     if dir_:
-        _sync_subtitle_pairs(c, _collect_subtitle_pairs(c, videos))
+        _sync_subtitle_pairs(c, _collect_subtitle_pairs(c, videos, skip_recent_hours))
         return
 
     chosen_video = _pick_media_file(c, videos, "Choose a video file")
@@ -753,10 +766,10 @@ def sync_subtitle(c: Context, partial_file_name: str = "", dir_: list[str] | Non
     subtitles = [
         path
         for path in _find_media_files(c, partial_file_name, dirs, SUBTITLE_EXTENSIONS)
-        if path.suffix[1:] in SUBTITLE_EXTENSIONS
+        if path.suffix[1:] in SUBTITLE_EXTENSIONS and not _is_recently_modified(path, skip_recent_hours)
     ]
     if not subtitles:
-        print_warning("No matching subtitles found")
+        print_warning("No matching subtitles found (or all were modified recently)")
         return
     subtitle = _pick_subtitle(c, video, subtitles)
     if subtitle:

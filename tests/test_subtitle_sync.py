@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import os
 import shutil
+import time
 from typing import TYPE_CHECKING
 
 import pytest
@@ -87,7 +89,7 @@ def test_selects_all_subtitles_before_syncing(tmp_path: Path, subtitle_tools: Pa
     ):
         path.write_text("subtitle")
 
-    sync_subtitle.body(Context(), "Episode", ["1", "Season 2"])
+    sync_subtitle.body(Context(), "Episode", ["1", "Season 2"], skip_recent_hours=0)
 
     assert subtitle_tools.read_text().splitlines() == [
         f"pick {subtitle_one}",
@@ -104,7 +106,7 @@ def test_subtitle_preview_shows_only_first_100_lines(tmp_path: Path, subtitle_to
     lines = [f"Subtitle line {number}" for number in range(1, 106)]
     subtitle.write_text("\n".join(lines) + "\n")
 
-    sync_subtitle.body(Context(Config(overrides={"run": {"in_stream": False}})), "Movie")
+    sync_subtitle.body(Context(Config(overrides={"run": {"in_stream": False}})), "Movie", skip_recent_hours=0)
 
     assert subtitle_tools.with_suffix(".preview").read_text().splitlines() == lines[:100]
 
@@ -118,7 +120,7 @@ def test_cancel_leaves_all_subtitles_unsynced(
     cancelled = tmp_path / "Episode 2.srt"
     monkeypatch.setenv("CANCEL_ON", str(cancelled))
 
-    sync_subtitle.body(Context(), dir_=["."])
+    sync_subtitle.body(Context(), dir_=["."], skip_recent_hours=0)
 
     assert subtitle_tools.read_text().splitlines() == [
         f"pick {tmp_path / 'Episode 1.srt'}",
@@ -132,7 +134,7 @@ def test_batch_filters_by_literal_partial_name(tmp_path: Path, subtitle_tools: P
     video.touch()
     subtitle.write_text("subtitle")
 
-    sync_subtitle.body(Context(), "Episode [01]", ["."])
+    sync_subtitle.body(Context(), "Episode [01]", ["."], skip_recent_hours=0)
 
     assert subtitle_tools.read_text().splitlines() == [f"pick {subtitle}", f"sync {video} : {subtitle}"]
 
@@ -144,7 +146,7 @@ def test_batch_does_not_sync_same_subtitle_twice(tmp_path: Path, subtitle_tools:
     subtitle.write_text("subtitle")
 
     with pytest.raises(SystemExit) as error:
-        sync_subtitle.body(Context(), dir_=["."])
+        sync_subtitle.body(Context(), dir_=["."], skip_recent_hours=0)
 
     assert error.value.code == 1
     assert subtitle_tools.read_text().splitlines() == [f"pick {subtitle}", f"pick {subtitle}"]
@@ -159,7 +161,7 @@ def test_batch_prefers_exact_directory_name(tmp_path: Path, subtitle_tools: Path
     video.touch()
     subtitle.write_text("subtitle")
 
-    sync_subtitle.body(Context(), dir_=["1"])
+    sync_subtitle.body(Context(), dir_=["1"], skip_recent_hours=0)
 
     assert subtitle_tools.read_text().splitlines() == [f"pick {subtitle}", f"sync {video} : {subtitle}"]
 
@@ -171,10 +173,27 @@ def test_batch_reports_ambiguous_directory_name(
     (tmp_path / "Season 10").mkdir()
 
     with pytest.raises(SystemExit) as error:
-        sync_subtitle.body(Context(), dir_=["1"])
+        sync_subtitle.body(Context(), dir_=["1"], skip_recent_hours=0)
 
     output = capsys.readouterr().out
     assert error.value.code == 1
     assert "Season 1\n" in output
     assert "Season 10" in output
     assert not subtitle_tools.exists()
+
+
+def test_skips_recently_modified_subtitles(tmp_path: Path, subtitle_tools: Path) -> None:
+    video = tmp_path / "Episode.mkv"
+    subtitle = video.with_suffix(".srt")
+    video.touch()
+    subtitle.write_text("subtitle")
+
+    sync_subtitle.body(Context(), dir_=["."])
+
+    assert not subtitle_tools.exists()
+
+    old = time.time() - 25 * 3600
+    os.utime(subtitle, (old, old))
+    sync_subtitle.body(Context(), dir_=["."])
+
+    assert subtitle_tools.read_text().splitlines() == [f"pick {subtitle}", f"sync {video} : {subtitle}"]
