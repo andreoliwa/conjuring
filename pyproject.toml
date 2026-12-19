@@ -138,6 +138,7 @@ target-version = "py39"
 ignore = [
   "ARG001", # Unused function argument: Invoke tasks require `c: Context` as first arg even when unused
   "COM812",
+  "CPY001", # Missing copyright notice: this project does not use file headers
   "D105", # Missing docstring in magic method
   "D107", # Missing docstring in ?
   "D203", # 1 blank line required before class docstring
@@ -149,6 +150,7 @@ ignore = [
   "FIX001",
   "FIX002", # Line contains TO DO, consider resolving the issue
   "PLC0415", # Import should be at top of file (lazy imports for performance)
+  "PLR0917", # Too many positional arguments: Invoke tasks take many CLI options (PLR0913 is still checked)
   "T201", # Allowing print statements in Invoke apps. typer.echo() is overkill
   "TC004", # Move import out of type-checking block (we use lazy imports + TYPE_CHECKING for type hints)
   "TD001", # Invalid TO DO tag
